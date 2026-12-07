@@ -49,7 +49,9 @@ again (or write your backup) to repair it.
    If the artwork is too detailed, the tool says so. Then reduce it with `--art-scale 0.9` (or smaller), or allow
    slightly coarser compression with `--quant-scale 2` (visible only as faint ringing around sharp edges).
 
-3. **Write it.** This takes about 2-3 minutes; every page is read back and compared.
+3. **Write it.** This takes about 2-3 minutes; every page is read back and compared. Before the first page is
+   written, the camera's current image is saved to `privacy-region-before-write-<date>-<time>.bin` in the current
+   directory (and nothing is written if that fails), so you can always undo the write.
 
    ```
    python3 webcam_privacy_region.py write my-region.bin --dry-run   # checks only
@@ -58,7 +60,8 @@ again (or write your backup) to repair it.
 
 4. Turn the privacy switch on and open a camera app.
 
-**Restore the original:** `python3 webcam_privacy_region.py write factory-privacy-region.bin`
+**Restore the original:** `python3 webcam_privacy_region.py write factory-privacy-region.bin` (or the
+`privacy-region-before-write-*.bin` file saved by the last write)
 
 ### Converter options
 

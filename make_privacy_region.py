@@ -445,7 +445,11 @@ def main() -> int:
     except Reject as e:
         print("REJECTED:", e)
         return 2
-    pathlib.Path(a.output).write_bytes(r)
+    try:
+        with open(a.output, "xb") as f:               # exclusive: never replaces an existing file
+            f.write(r)
+    except FileExistsError:
+        ap.error(f"{a.output} exists; not overwriting")
     if a.preview:
         decoded.save(a.preview)
     for n in info["notes"]:

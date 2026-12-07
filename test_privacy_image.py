@@ -3,6 +3,7 @@
 They use a synthetic template with the factory header layout. Set FW13_FACTORY_REGION to your camera backup to also
 run the round trip on the real factory image.
 """
+import contextlib
 import hashlib
 import io
 import os
@@ -96,7 +97,7 @@ class Convert(unittest.TestCase):
         im = Image.frombytes("L", (64, 64), bytes(50 + rnd.randrange(-5, 6) for _ in range(64 * 64)))
         ImageDraw.Draw(im).rectangle((20, 20, 40, 40), fill=200)
         out, levels = m.flatten(im, 8)
-        self.assertEqual(set(out.getdata()), {levels[0], levels[1]})
+        self.assertEqual(set(out.tobytes()), {levels[0], levels[1]})
 
     @unittest.skipUnless(FACTORY, "set FW13_FACTORY_REGION to a factory region backup")
     def test_factory_artwork_round_trip(self):
@@ -242,6 +243,66 @@ class WriterValidate(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "REFUSED"):
             cam.set_cmd(w.cmd(2, 0xa0, 0xd000, 0x1000))
         self.assertEqual(len(sent), 2)
+
+
+class FakeCam:
+    """In-memory stand-in for w.Cam: a region held as 0x1000-byte pages."""
+
+    def __init__(self, current, region):
+        self.region = region
+        self.pages = {p: current[p - 0x2000:p - 0x1000] for p in w.PAGES}
+        self.written = []
+
+    def read_page(self, page):
+        return self.pages[page]
+
+    def write_page(self, page):
+        self.written.append(page)
+        self.pages[page] = self.region[page - 0x2000:page - 0x1000]
+
+    def set_cmd(self, p):
+        pass
+
+
+class WriteRegion(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        new = bytearray(TEMPLATE)
+        new[0x5000] ^= 1                            # differs from the camera in exactly one page
+        self.new = bytes(new)
+
+    def run_write(self, cam, backup_dir=None):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return w.write_region(cam, self.new, backup_dir or self.tmp.name)
+
+    def test_saves_current_image_before_writing(self):
+        cam = FakeCam(TEMPLATE, self.new)
+        self.assertEqual(self.run_write(cam), 0)
+        self.assertEqual(cam.written, [0x7000])
+        (saved,) = os.listdir(self.tmp.name)
+        self.assertTrue(saved.startswith("privacy-region-before-write-"))
+        with open(os.path.join(self.tmp.name, saved), "rb") as f:
+            self.assertEqual(f.read(), TEMPLATE)    # the camera's previous image, not the new one
+
+    def test_no_write_when_backup_cannot_be_saved(self):
+        cam = FakeCam(TEMPLATE, self.new)
+        self.assertEqual(self.run_write(cam, os.path.join(self.tmp.name, "missing", "dir")), 1)
+        self.assertEqual(cam.written, [])
+
+    def test_nothing_to_write_makes_no_backup(self):
+        cam = FakeCam(TEMPLATE, TEMPLATE)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(w.write_region(cam, TEMPLATE, self.tmp.name), 0)
+        self.assertEqual((cam.written, os.listdir(self.tmp.name)), ([], []))
+
+    def test_save_new_never_overwrites(self):
+        path = os.path.join(self.tmp.name, "x.bin")
+        w.save_new(path, b"one")
+        with self.assertRaises(SystemExit):
+            w.save_new(path, b"two")
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), b"one")
 
 
 if __name__ == "__main__":

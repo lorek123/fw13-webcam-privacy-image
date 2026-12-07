@@ -29,6 +29,10 @@ import pathlib
 import struct
 import sys
 import time
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from typing import Self  # typing.Self needs Python 3.11
 
 UNIT, SEL_CMD, SEL_DATA = 4, 0x0a, 0x0b
 SET_CUR, GET_CUR, GET_LEN = 0x01, 0x81, 0x85
@@ -100,9 +104,24 @@ class Cam:
         if [p for p in glob.glob("/proc/[0-9]*/fd/*") if os.path.realpath(p) == node]:
             raise SystemExit("camera in use; close all camera apps first")
         self.fd = os.open(node, os.O_RDWR)
-        if int.from_bytes(self._io(SEL_DATA, GET_LEN, 2), "little") != 8:
-            raise SystemExit("unexpected extension unit data length; stopping")
-        self.set_cmd(RESET)
+        try:
+            if int.from_bytes(self._io(SEL_DATA, GET_LEN, 2), "little") != 8:
+                raise SystemExit("unexpected extension unit data length; stopping")
+            self.set_cmd(RESET)
+        except BaseException:
+            self.close()
+            raise
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self.fd >= 0:
+            os.close(self.fd)
+            self.fd = -1
 
     def _io(self, sel: int, query: int, size: int, payload: bytes | None = None) -> bytes:
         buf = (ctypes.c_uint8 * size)(*(payload or b""))
@@ -172,12 +191,22 @@ def do_check(path: str) -> int:
     return 0
 
 
+def save_new(path: str, data: bytes) -> None:
+    """Write a new file, never replacing an existing one."""
+    try:
+        with open(path, "xb") as f:
+            f.write(data)
+    except FileExistsError:
+        raise SystemExit(f"{path} exists; not overwriting") from None
+
+
 def do_backup(path: str) -> int:
     if os.path.exists(path):
-        raise SystemExit(f"{path} exists; not overwriting")
-    r = Cam().read_region()
+        raise SystemExit(f"{path} exists; not overwriting")     # fail before the slow camera read
+    with Cam() as cam:
+        r = cam.read_region()
     errs = validate(r)
-    pathlib.Path(path).write_bytes(r)
+    save_new(path, r)
     log(f"saved {path} sha256 {hashlib.sha256(r).hexdigest()}")
     if errs:
         log("WARNING: the camera's region does not pass the format checks:", "; ".join(errs))
@@ -191,7 +220,11 @@ def do_write(path: str, dry: bool) -> int:
     if rc or dry:
         return rc
     region = pathlib.Path(path).read_bytes()
-    cam = Cam(region)
+    with Cam(region) as cam:
+        return write_region(cam, region)
+
+
+def write_region(cam: Cam, region: bytes, backup_dir: str = ".") -> int:
     before = {p: cam.read_page(p) for p in PAGES}
     if struct.unpack_from("<III", before[0x2000], 0) != (0x58815881, BLOCK_LEN, 0xaa55aa55):
         log("privacy block header on the camera not as expected; not writing")
@@ -202,6 +235,13 @@ def do_write(path: str, dry: bool) -> int:
         cam.set_cmd(RESET)
         log("nothing to write: the camera already has this image")
         return 0
+    saved = os.path.join(backup_dir, time.strftime("privacy-region-before-write-%Y%m%d-%H%M%S.bin"))
+    try:
+        save_new(saved, b"".join(before[p] for p in PAGES))
+    except OSError as e:
+        log(f"cannot save a backup of the camera's current image ({e}); not writing")
+        return 1
+    log(f"saved the camera's current image to {saved} (write it back to undo)")
     for page in PAGES:
         if before[page] == region[page - 0x2000:page - 0x1000]:
             continue
