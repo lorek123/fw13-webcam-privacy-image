@@ -3,7 +3,13 @@
 They use a synthetic template with the factory header layout. Set FW13_FACTORY_REGION to your camera backup to also
 run the round trip on the real factory image.
 """
-import hashlib, io, os, random, struct, tempfile, unittest
+import hashlib
+import io
+import os
+import random
+import struct
+import tempfile
+import unittest
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -31,16 +37,15 @@ def synthetic_template():
 
 
 TEMPLATE = synthetic_template()
-_tf = tempfile.NamedTemporaryFile(suffix=".bin", delete=False)
-_tf.write(TEMPLATE)
-_tf.close()
+with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as _tf:
+    _tf.write(TEMPLATE)
 ORIG = _tf.name
 m.KNOWN_TEMPLATES[hashlib.sha256(TEMPLATE).hexdigest()[:8]] = "synthetic test template"
 
 
 def save(im):
-    f = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
-    im.save(f.name)
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f:
+        im.save(f, format="PNG")
     return f.name
 
 
@@ -70,7 +75,7 @@ class Convert(unittest.TestCase):
         p = save(text_image(30, 230))
         with self.assertRaisesRegex(m.Reject, "too complex"):
             m.convert(p, ORIG)
-        r, decoded, info = m.convert(p, ORIG, auto_fit=True)
+        _r, _decoded, info = m.convert(p, ORIG, auto_fit=True)
         self.assertIn("auto-fit applied: blockify (flat 8x8 blocks)", info["notes"])
         self.assertLessEqual(info["fill"], m.MAX_TESTED_FILL)
 
@@ -173,9 +178,8 @@ class RegionChecks(unittest.TestCase):
     def test_unknown_template(self):
         t = bytearray(TEMPLATE)
         t[0x7000] ^= 1
-        f = tempfile.NamedTemporaryFile(delete=False)
-        f.write(t)
-        f.close()
+        with tempfile.NamedTemporaryFile(delete=False) as f:
+            f.write(t)
         with self.assertRaisesRegex(m.Reject, "not a known factory region"):
             m.convert(save(Image.new("L", (8, 8))), f.name)
 

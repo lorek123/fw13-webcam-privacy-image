@@ -18,7 +18,15 @@ Safety:
 
 No root needed: the camera device node is usually accessible to the logged-in user.
 """
-import ctypes, fcntl, glob, hashlib, os, struct, sys, time
+import ctypes
+import fcntl
+import glob
+import hashlib
+import os
+import pathlib
+import struct
+import sys
+import time
 
 UNIT, SEL_CMD, SEL_DATA = 4, 0x0a, 0x0b
 SET_CUR, GET_CUR, GET_LEN = 0x01, 0x81, 0x85
@@ -67,14 +75,14 @@ class Q(ctypes.Structure):
 
 def usb_identity(node):
     d = os.path.realpath(f"/sys/class/video4linux/{os.path.basename(node)}/device/..")
-    return tuple(open(os.path.join(d, a)).read().strip() for a in ("idVendor", "idProduct", "bcdDevice"))
+    return tuple(pathlib.Path(d, a).read_text().strip() for a in ("idVendor", "idProduct", "bcdDevice"))
 
 
 def find_camera():
     for node in sorted({os.path.realpath(p) for p in glob.glob("/dev/video*")}):
         try:
-            if usb_identity(node) in SUPPORTED and open(
-                    f"/sys/class/video4linux/{os.path.basename(node)}/index").read().strip() == "0":
+            index = pathlib.Path(f"/sys/class/video4linux/{os.path.basename(node)}/index")
+            if usb_identity(node) in SUPPORTED and index.read_text().strip() == "0":
                 return node
         except OSError:
             continue
@@ -148,7 +156,7 @@ class Cam:
 
 
 def do_check(path):
-    r = open(path, "rb").read()
+    r = pathlib.Path(path).read_bytes()
     log(f"{path} sha256 {hashlib.sha256(r).hexdigest()}")
     errs = validate(r)
     if errs:
@@ -163,7 +171,7 @@ def do_backup(path):
         raise SystemExit(f"{path} exists; not overwriting")
     r = Cam().read_region()
     errs = validate(r)
-    open(path, "wb").write(r)
+    pathlib.Path(path).write_bytes(r)
     log(f"saved {path} sha256 {hashlib.sha256(r).hexdigest()}")
     if errs:
         log("WARNING: the camera's region does not pass the format checks:", "; ".join(errs))
@@ -176,7 +184,7 @@ def do_write(path, dry):
     rc = do_check(path)
     if rc or dry:
         return rc
-    region = open(path, "rb").read()
+    region = pathlib.Path(path).read_bytes()
     cam = Cam(region)
     before = {p: cam.read_page(p) for p in PAGES}
     if struct.unpack_from("<III", before[0x2000], 0) != (0x58815881, BLOCK_LEN, 0xaa55aa55):

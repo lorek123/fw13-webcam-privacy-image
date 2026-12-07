@@ -25,12 +25,19 @@ Usage: make_privacy_region.py INPUT_IMAGE OUT_REGION.bin --template BACKUP.bin [
                               [--quant-scale Q]] [--fit contain|cover|stretch] [--background 0-255] [--flatten T]
                               [--auto-fit] [--preview OUT.png]
 """
-import argparse, hashlib, io, os, struct, subprocess, sys
+import argparse
+import hashlib
+import io
+import os
+import pathlib
+import struct
+import subprocess
+import sys
 
 from PIL import Image, ImageChops, ImageFilter
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))     # also works with python3 -I
-import webcam_privacy_region as writer  # noqa: E402
+import webcam_privacy_region as writer
 
 KNOWN_TEMPLATES = {
     "52f27b11": "factory image, firmware 1.11",
@@ -63,7 +70,7 @@ def need(cond, msg):
 # ---------- template ----------
 
 def load_template(path):
-    t = open(path, "rb").read()
+    t = pathlib.Path(path).read_bytes()
     tag = hashlib.sha256(t).hexdigest()[:8]
     need(tag in KNOWN_TEMPLATES, f"template {path} (sha256 {tag}...) is not a known factory region. Use the backup "
                                  "made before your first write; if it is a factory image this tool does not know yet, "
@@ -213,7 +220,8 @@ def rebuild_jpeg(r):
     w, h = struct.unpack_from("<HH", r, 0x0d)
     s1 = r[S1_OFF:S1_OFF + S1_LEN]
     end = s1.rfind(b"\xff\xd9")
-    return (b"\xff\xd8" + seg(0xdb, b"\x00" + r[0x20:0x60]) + seg(0xc0, struct.pack(">BHHB", 8, h, w, 1) + b"\x01\x11\x00")
+    return (b"\xff\xd8" + seg(0xdb, b"\x00" + r[0x20:0x60])
+            + seg(0xc0, struct.pack(">BHHB", 8, h, w, 1) + b"\x01\x11\x00")
             + seg(0xc4, b"\x00" + STD_DC[0] + STD_DC[1]) + seg(0xc4, b"\x10" + STD_AC[0] + STD_AC[1])
             + seg(0xda, bytes([1, 1, 0, 0, 63, 0])) + s1[2:end + 2])
 
@@ -225,8 +233,8 @@ def check_decode(r, encoded):
     a.load()
     need(a.size == (w, h) and a.mode == "L", f"rebuilt JPEG decodes as {a.size} {a.mode}")
     need(a.tobytes() == Image.open(io.BytesIO(encoded)).tobytes(), "rebuilt JPEG differs from the encoder output")
-    ff = subprocess.run(["ffmpeg", "-v", "error", "-xerror", "-f", "mjpeg", "-i", "-", "-f", "rawvideo", "-pix_fmt", "gray",
-                         "-"], input=rebuilt, capture_output=True)
+    ff = subprocess.run(["ffmpeg", "-v", "error", "-xerror", "-f", "mjpeg", "-i", "-", "-f", "rawvideo",
+                         "-pix_fmt", "gray", "-"], input=rebuilt, capture_output=True, check=False)
     need(ff.returncode == 0 and not ff.stderr.strip(), "ffmpeg: " + ff.stderr.decode(errors="replace").strip()[-300:])
     need(len(ff.stdout) == w * h, f"ffmpeg decoded {len(ff.stdout)} bytes")
     diff = max(abs(x - y) for x, y in zip(ff.stdout[::97], a.tobytes()[::97]))
@@ -296,7 +304,8 @@ def convert(src, template_path, fit="contain", background=0, auto_fit=False, fla
         check_layout(r, t)
         writer_gate(r)
         decoded, diff = check_decode(r, enc)
-        return r, decoded, dict(template=tdesc, scan_bytes=len(data), fill=fill, ffmpeg_diff=diff, notes=notes)
+        return r, decoded, {"template": tdesc, "scan_bytes": len(data), "fill": fill, "ffmpeg_diff": diff,
+                            "notes": notes}
     raise last
 
 
@@ -377,8 +386,8 @@ def convert_native(src, template_path, fit="contain", background=0, flatten_tol=
     check_layout(r, t, allow_qt=quant_scale != 1.0)
     writer_gate(r)
     decoded, diff = check_decode(r, enc)
-    return r, preview_frame(decoded, bg), dict(template=tdesc, scan_bytes=len(data), fill=fill, ffmpeg_diff=diff,
-                                                notes=notes)
+    return r, preview_frame(decoded, bg), {"template": tdesc, "scan_bytes": len(data), "fill": fill,
+                                                "ffmpeg_diff": diff, "notes": notes}
 
 
 def main():
@@ -412,7 +421,7 @@ def main():
     except Reject as e:
         print("REJECTED:", e)
         return 2
-    open(a.output, "wb").write(r)
+    pathlib.Path(a.output).write_bytes(r)
     if a.preview:
         decoded.save(a.preview)
     for n in info["notes"]:
