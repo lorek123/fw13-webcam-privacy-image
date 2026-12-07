@@ -21,7 +21,7 @@ The 1st-gen module (Realtek RTS5853, `0bda:5634`) does not work this way: its pr
 
 ## Requirements
 
-Linux with the `uvcvideo` driver, Python 3.9+, Pillow and `ffmpeg` (used to double-check the JPEG data).
+Linux with the `uvcvideo` driver, Python 3.9+, Pillow 9.1+ and `ffmpeg` (used to double-check the JPEG data).
 On Debian/Ubuntu: `sudo apt install python3-pil ffmpeg`. No root needed: the camera device is accessible to the
 logged-in user.
 
@@ -91,6 +91,8 @@ again (or write your backup) to repair it.
 python3 -m unittest test_privacy_image
 FW13_FACTORY_REGION=factory-privacy-region.bin python3 -m unittest test_privacy_image   # adds a test on the real image
 ```
+
+Type check and lint (optional): `uvx --with pillow mypy` and `uvx ruff check .`.
 
 The tests need no camera; they use a synthetic template with the factory header layout.
 

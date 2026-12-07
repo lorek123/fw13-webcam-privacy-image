@@ -18,6 +18,8 @@ Safety:
 
 No root needed: the camera device node is usually accessible to the logged-in user.
 """
+from __future__ import annotations
+
 import ctypes
 import fcntl
 import glob
@@ -39,17 +41,17 @@ PAGES = range(0x2000, 0xd000, 0x1000)          # user addresses; flash = 0x72000
 SUPPORTED = {("32ac", "001c", "0111")}
 
 
-def log(*a):
+def log(*a: object) -> None:
     print(time.strftime("%H:%M:%S"), *a, flush=True)
 
 
-def cmd(group, op, addr, n):
+def cmd(group: int, op: int, addr: int, n: int) -> bytes:
     return bytes([group, op, addr & 0xff, addr >> 8 & 0xff, n & 0xff, n >> 8, addr >> 16 & 0xff, addr >> 24 & 0xff])
 
 
-def validate(r):
+def validate(r: bytes) -> list[str]:
     """Format rules the firmware relies on (FORMAT.md). Returns a list of problems (empty = ok)."""
-    errs = []
+    errs: list[str] = []
     if len(r) != REGION_LEN:
         return [f"length {len(r):#x} != {REGION_LEN:#x}"]
     m0, size, m8, mode = struct.unpack_from("<IIIB", r, 0)
@@ -73,12 +75,12 @@ class Q(ctypes.Structure):
                 ("size", ctypes.c_uint16), ("data", ctypes.c_void_p)]
 
 
-def usb_identity(node):
+def usb_identity(node: str) -> tuple[str, ...]:
     d = os.path.realpath(f"/sys/class/video4linux/{os.path.basename(node)}/device/..")
     return tuple(pathlib.Path(d, a).read_text().strip() for a in ("idVendor", "idProduct", "bcdDevice"))
 
 
-def find_camera():
+def find_camera() -> str:
     for node in sorted({os.path.realpath(p) for p in glob.glob("/dev/video*")}):
         try:
             index = pathlib.Path(f"/sys/class/video4linux/{os.path.basename(node)}/index")
@@ -91,9 +93,9 @@ def find_camera():
 
 
 class Cam:
-    def __init__(self, region=None):
+    def __init__(self, region: bytes | None = None) -> None:
         self.region = region
-        self.armed = None          # (page, next offset) while a write command is accepted
+        self.armed: tuple[int, int] | None = None     # (page, next offset) while a write command is accepted
         node = find_camera()
         if [p for p in glob.glob("/proc/[0-9]*/fd/*") if os.path.realpath(p) == node]:
             raise SystemExit("camera in use; close all camera apps first")
@@ -102,12 +104,12 @@ class Cam:
             raise SystemExit("unexpected extension unit data length; stopping")
         self.set_cmd(RESET)
 
-    def _io(self, sel, query, size, payload=None):
+    def _io(self, sel: int, query: int, size: int, payload: bytes | None = None) -> bytes:
         buf = (ctypes.c_uint8 * size)(*(payload or b""))
         fcntl.ioctl(self.fd, UVCIOC_CTRL_QUERY, Q(UNIT, sel, query, size, ctypes.addressof(buf)))
         return bytes(buf)
 
-    def set_cmd(self, p):
+    def set_cmd(self, p: bytes) -> None:
         ok = p == RESET
         for page in PAGES:
             ok |= self.region is not None and p == cmd(2, 0xa0, page, 0x1000)   # write one allowed page
@@ -116,17 +118,19 @@ class Cam:
             raise RuntimeError(f"REFUSED command {p.hex(' ')}")
         self._io(SEL_CMD, SET_CUR, 8, p)
 
-    def set_data(self, chunk):
+    def set_data(self, chunk: bytes) -> None:
+        if self.armed is None or self.region is None:
+            raise RuntimeError("REFUSED data without a write command")
         page, off = self.armed
         if chunk != self.region[page - 0x2000 + off:page - 0x2000 + off + 8]:
             raise RuntimeError("REFUSED data not from region file")
         self._io(SEL_DATA, SET_CUR, 8, chunk)
         self.armed = (page, off + 8)
 
-    def status(self):
+    def status(self) -> bytes:
         return self._io(SEL_CMD, GET_CUR, 8)
 
-    def read_page(self, page):
+    def read_page(self, page: int) -> bytes:
         self.set_cmd(cmd(2, 0xd5, 0x72000 + page, 0x1000))
         d = b"".join(self._io(SEL_DATA, GET_CUR, 8) for _ in range(0x1000 // 8))
         st = self.status()
@@ -134,7 +138,9 @@ class Cam:
             raise RuntimeError(f"read status {st.hex(' ')}")
         return d
 
-    def write_page(self, page):
+    def write_page(self, page: int) -> None:
+        if self.region is None:
+            raise RuntimeError("REFUSED write without a region file")
         self.set_cmd(cmd(2, 0xa0, page, 0x1000))
         st = self.status()
         if st[0] != 2:
@@ -151,11 +157,11 @@ class Cam:
             self.set_cmd(RESET)
             raise RuntimeError(f"status after page {page:#x}: {st.hex(' ')}")
 
-    def read_region(self):
+    def read_region(self) -> bytes:
         return b"".join(self.read_page(p) for p in PAGES)
 
 
-def do_check(path):
+def do_check(path: str) -> int:
     r = pathlib.Path(path).read_bytes()
     log(f"{path} sha256 {hashlib.sha256(r).hexdigest()}")
     errs = validate(r)
@@ -166,7 +172,7 @@ def do_check(path):
     return 0
 
 
-def do_backup(path):
+def do_backup(path: str) -> int:
     if os.path.exists(path):
         raise SystemExit(f"{path} exists; not overwriting")
     r = Cam().read_region()
@@ -180,7 +186,7 @@ def do_backup(path):
     return 0
 
 
-def do_write(path, dry):
+def do_write(path: str, dry: bool) -> int:
     rc = do_check(path)
     if rc or dry:
         return rc
@@ -211,7 +217,7 @@ def do_write(path, dry):
     return 0
 
 
-def main(argv):
+def main(argv: list[str]) -> int:
     if len(argv) >= 2 and argv[0] in ("check", "write") and not os.path.isfile(argv[1]):
         raise SystemExit(f"{argv[1]}: no such file")
     if len(argv) < 2 or argv[0] not in ("check", "backup", "write") or (argv[0] != "write" and len(argv) != 2) \

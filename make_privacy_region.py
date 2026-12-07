@@ -25,6 +25,8 @@ Usage: make_privacy_region.py INPUT_IMAGE OUT_REGION.bin --template BACKUP.bin [
                               [--quant-scale Q]] [--fit contain|cover|stretch] [--background 0-255] [--flatten T]
                               [--auto-fit] [--preview OUT.png]
 """
+from __future__ import annotations
+
 import argparse
 import hashlib
 import io
@@ -33,6 +35,9 @@ import pathlib
 import struct
 import subprocess
 import sys
+from collections.abc import Callable
+from functools import partial
+from typing import NamedTuple, TypedDict
 
 from PIL import Image, ImageChops, ImageFilter
 
@@ -62,14 +67,28 @@ class Reject(Exception):
     pass
 
 
-def need(cond, msg):
+class Info(TypedDict):
+    template: str
+    scan_bytes: int
+    fill: int
+    ffmpeg_diff: int
+    notes: list[str]
+
+
+class Converted(NamedTuple):
+    region: bytes
+    image: Image.Image      # what the camera shows (preview_frame in native mode, else the decoded image)
+    info: Info
+
+
+def need(cond: object, msg: str) -> None:
     if not cond:
         raise Reject(msg)
 
 
 # ---------- template ----------
 
-def load_template(path):
+def load_template(path: str) -> tuple[bytes, str]:
     t = pathlib.Path(path).read_bytes()
     tag = hashlib.sha256(t).hexdigest()[:8]
     need(tag in KNOWN_TEMPLATES, f"template {path} (sha256 {tag}...) is not a known factory region. Use the backup "
@@ -80,17 +99,18 @@ def load_template(path):
     return t, KNOWN_TEMPLATES[tag]
 
 
-def header_qtable(t):
+def header_qtable(t: bytes) -> bytes:
     """Luma quant table from the region header, in zigzag order (as stored in a DQT segment)."""
     return bytes(t[0x20:0x60])
 
 
 # ---------- image preparation ----------
 
-def prepare(src, fit, background):
-    im = Image.open(src)
+def prepare(src: str, fit: str, background: int) -> tuple[Image.Image, list[str]]:
+    im: Image.Image = Image.open(src)
     im.load()
-    orig_size, notes = im.size, []
+    orig_size = im.size
+    notes: list[str] = []
     if im.mode in ("RGBA", "LA", "PA") or (im.mode == "P" and "transparency" in im.info):
         bg = Image.new("RGBA", im.size, (background, background, background, 255))
         im = Image.alpha_composite(bg, im.convert("RGBA"))
@@ -102,15 +122,15 @@ def prepare(src, fit, background):
     im = im.convert("L")
     if im.size != (W, H):
         if fit == "stretch":
-            im = im.resize((W, H), Image.LANCZOS)
+            im = im.resize((W, H), Image.Resampling.LANCZOS)
         elif fit == "cover":
             s = max(W / im.width, H / im.height)
-            r = im.resize((max(W, round(im.width * s)), max(H, round(im.height * s))), Image.LANCZOS)
+            r = im.resize((max(W, round(im.width * s)), max(H, round(im.height * s))), Image.Resampling.LANCZOS)
             x, y = (r.width - W) // 2, (r.height - H) // 2
             im = r.crop((x, y, x + W, y + H))
         else:
             s = min(W / im.width, H / im.height)
-            r = im.resize((max(1, round(im.width * s)), max(1, round(im.height * s))), Image.LANCZOS)
+            r = im.resize((max(1, round(im.width * s)), max(1, round(im.height * s))), Image.Resampling.LANCZOS)
             canvas = Image.new("L", (W, H), background)
             canvas.paste(r, ((W - r.width) // 2, (H - r.height) // 2))
             im = canvas
@@ -118,16 +138,16 @@ def prepare(src, fit, background):
     return im, notes
 
 
-def blockify(im, levels=None):
-    small = im.resize((W // 8, H // 8), Image.BOX)
+def blockify(im: Image.Image, levels: int | None = None) -> Image.Image:
+    small = im.resize((W // 8, H // 8), Image.Resampling.BOX)
     if levels:
         small = small.quantize(levels).convert("L")
-    return small.resize((W, H), Image.NEAREST)
+    return small.resize((W, H), Image.Resampling.NEAREST)
 
 
 # ---------- encoding and JPEG checks ----------
 
-def encode(im, qt_zz):
+def encode(im: Image.Image, qt_zz: bytes) -> bytes:
     natural = [0] * 64
     for i, z in enumerate(ZIGZAG):
         natural[z] = qt_zz[i]
@@ -136,10 +156,11 @@ def encode(im, qt_zz):
     return b.getvalue()
 
 
-def parse_jpeg(j):
+def parse_jpeg(j: bytes) -> tuple[list[tuple[int, bytes]], bytes]:
     """Returns (segments [(marker, payload)], entropy data incl. final FF D9)."""
     need(j[:2] == b"\xff\xd8", "no SOI")
-    i, segs = 2, []
+    i = 2
+    segs: list[tuple[int, bytes]] = []
     while True:
         need(i + 4 <= len(j) and j[i] == 0xff, f"bad marker at {i}")
         m = j[i + 1]
@@ -150,7 +171,7 @@ def parse_jpeg(j):
             return segs, j[i:]
 
 
-def check_jpeg(j, qt_zz, w=W, h=H):
+def check_jpeg(j: bytes, qt_zz: bytes, w: int = W, h: int = H) -> bytes:
     segs, data = parse_jpeg(j)
     markers = [m for m, _ in segs]
     allowed = {0xe0, 0xdb, 0xc0, 0xc4, 0xda}          # APP0 (JFIF) is dropped with the other headers
@@ -177,7 +198,7 @@ def check_jpeg(j, qt_zz, w=W, h=H):
 
 # ---------- region ----------
 
-def build_region(t, data, header=None):
+def build_region(t: bytes, data: bytes, header: bytes | None = None) -> tuple[bytes, int]:
     """data = entropy-coded scan incl. final FF D9; header = patched header (native mode) or None (template's)."""
     body = data[:-2]
     used = 2 + len(body) + len(TAIL)
@@ -195,7 +216,7 @@ HEADER_PATCHABLE = {0x0d, 0x0e, 0x0f, 0x10, 0x15}    # W, H (LE16) and fill Y; n
 LUMA_QT = set(range(0x20, 0x60))                     # only with --quant-scale
 
 
-def check_layout(r, t, allow_qt=False):
+def check_layout(r: bytes, t: bytes, allow_qt: bool = False) -> None:
     need(len(r) == REGION_LEN, "region length")
     changed = {i for i in range(S1_OFF) if r[i] != t[i]}
     allowed = HEADER_PATCHABLE | (LUMA_QT if allow_qt else set())
@@ -208,14 +229,14 @@ def check_layout(r, t, allow_qt=False):
     need(r[S1_OFF + S1_LEN - len(TAIL):S1_OFF + S1_LEN] == TAIL, "stream1 must end with FF D9 00 00 00")
 
 
-def writer_gate(r):
+def writer_gate(r: bytes) -> None:
     errs = writer.validate(r)
     need(not errs, "the writer's format check rejects the region: " + "; ".join(errs))
 
 
-def rebuild_jpeg(r):
+def rebuild_jpeg(r: bytes) -> bytes:
     """Full JPEG from the region alone, with the headers the camera's decoder uses."""
-    def seg(m, p):
+    def seg(m: int, p: bytes) -> bytes:
         return b"\xff" + bytes([m]) + struct.pack(">H", len(p) + 2) + p
     w, h = struct.unpack_from("<HH", r, 0x0d)
     s1 = r[S1_OFF:S1_OFF + S1_LEN]
@@ -226,7 +247,7 @@ def rebuild_jpeg(r):
             + seg(0xda, bytes([1, 1, 0, 0, 63, 0])) + s1[2:end + 2])
 
 
-def check_decode(r, encoded):
+def check_decode(r: bytes, encoded: bytes) -> tuple[Image.Image, int]:
     rebuilt = rebuild_jpeg(r)
     w, h = struct.unpack_from("<HH", r, 0x0d)
     a = Image.open(io.BytesIO(rebuilt))
@@ -244,7 +265,7 @@ def check_decode(r, encoded):
 
 # ---------- main ----------
 
-def flatten(im, tolerance):
+def flatten(im: Image.Image, tolerance: int) -> tuple[Image.Image, tuple[int, int]]:
     """Snap greys within +-tolerance of the two dominant levels to those levels (removes grain/noise)."""
     h = im.histogram()
     a = max(range(256), key=lambda v: h[v])
@@ -253,7 +274,7 @@ def flatten(im, tolerance):
     return im.point(lut), (a, b)
 
 
-def refine(base, mosaic, qt, budget):
+def refine(base: Image.Image, mosaic: Image.Image, qt: bytes, budget: int) -> tuple[Image.Image, float]:
     """Blend the mosaic back toward the original while it still fits: uses spare bytes for sharpness and keeps
     the 0xFF fill small."""
     lo, best = 0.0, mosaic
@@ -268,21 +289,22 @@ def refine(base, mosaic, qt, budget):
     return best, lo
 
 
-def convert(src, template_path, fit="contain", background=0, auto_fit=False, flatten_tol=0):
+def convert(src: str, template_path: str, fit: str = "contain", background: int = 0, auto_fit: bool = False,
+            flatten_tol: int = 0) -> Converted:
     t, tdesc = load_template(template_path)
     qt = header_qtable(t)
     base, notes = prepare(src, fit, background)
     if flatten_tol:
         base, levels = flatten(base, flatten_tol)
         notes.append(f"flattened greys within +-{flatten_tol} of {levels[0]} and {levels[1]}")
-    steps = [("as is", lambda im: im)]
+    steps: list[tuple[str, Callable[[Image.Image], Image.Image]]] = [("as is", lambda im: im)]
     if auto_fit:
         # Blur/softening does not help (measured): the cost is edges inside 8x8 blocks. Making every block flat
         # leaves only DC differences, which nearly always fits, at the price of an 8-pixel mosaic look.
         steps.append(("blockify (flat 8x8 blocks)", blockify))
         for lv in (4, 2):
-            steps.append((f"blockify + {lv} grey levels", lambda im, lv=lv: blockify(im, lv)))
-    last = None
+            steps.append((f"blockify + {lv} grey levels", partial(blockify, levels=lv)))
+    last: Reject | None = None
     for name, fn in steps:
         im = fn(base)
         enc = encode(im, qt)
@@ -304,23 +326,24 @@ def convert(src, template_path, fit="contain", background=0, auto_fit=False, fla
         check_layout(r, t)
         writer_gate(r)
         decoded, diff = check_decode(r, enc)
-        return r, decoded, {"template": tdesc, "scan_bytes": len(data), "fill": fill, "ffmpeg_diff": diff,
-                            "notes": notes}
-    raise last
+        return Converted(r, decoded, {"template": tdesc, "scan_bytes": len(data), "fill": fill,
+                                      "ffmpeg_diff": diff, "notes": notes})
+    raise last or Reject("no encoding step ran")
 
 
-def preview_frame(decoded, fill_y):
+def preview_frame(decoded: Image.Image, fill_y: int) -> Image.Image:
     """What the camera shows in 1080p: the image at the top-left at native size, the rest in the fill colour."""
     frame = Image.new("L", (W, H), fill_y)
     frame.paste(decoded, (0, 0))
     return frame
 
 
-def scaled_qtable(qt, k):
+def scaled_qtable(qt: bytes, k: float) -> bytes:
     return bytes(max(1, min(255, round(v * k))) for v in qt)
 
 
-def convert_native(src, template_path, fit="contain", background=0, flatten_tol=0, art_scale=1.0, quant_scale=1.0):
+def convert_native(src: str, template_path: str, fit: str = "contain", background: int = 0, flatten_tol: int = 0,
+                   art_scale: float = 1.0, quant_scale: float = 1.0) -> Converted:
     """Store only the top-left part of the frame that contains the artwork, at native resolution (no mosaic).
     Measured on the device: the camera places the image at the frame's top-left corner and paints the
     rest with the header fill colour; the width must stay 1920 (rows are written with a fixed 1920-pixel stride:
@@ -337,7 +360,7 @@ def convert_native(src, template_path, fit="contain", background=0, flatten_tol=
         bg = levels[0]
         notes.append(f"flattened greys within +-{flatten_tol} of {levels[0]} and {levels[1]}")
     if art_scale != 1.0:
-        big = base.resize((round(W * art_scale), round(H * art_scale)), Image.LANCZOS)
+        big = base.resize((round(W * art_scale), round(H * art_scale)), Image.Resampling.LANCZOS)
         if flatten_tol:
             big, _ = flatten(big, flatten_tol)
         frame = Image.new("L", (W, H), bg)
@@ -350,20 +373,21 @@ def convert_native(src, template_path, fit="contain", background=0, flatten_tol=
     art = base.point(lambda v: 255 if abs(v - bg) > 24 else 0)
     art = art.filter(ImageFilter.MinFilter(5)).filter(ImageFilter.MaxFilter(5))
     box = art.getbbox()
-    need(box is not None, "no artwork found (image is all background)")
+    if box is None:
+        raise Reject("no artwork found (image is all background)")
     keep = art.filter(ImageFilter.MaxFilter(25))
     base = Image.composite(base, Image.new("L", base.size, bg), keep)
     x1, y1 = box[2], box[3]
     need(box[0] > 8 and box[1] > 8 and x1 < W - 8 and y1 < H - 8, "artwork touches the frame edge after scaling")
 
-    def crop(w, h):
+    def crop(w: int, h: int) -> Image.Image:
         return base.crop((0, 0, w, h))
 
     w = W
     h = min(H, (y1 + 16 + 7) // 8 * 8)
     budget = S1_LEN - MAX_TESTED_FILL // 2
 
-    def used(w, h):
+    def used(w: int, h: int) -> int:
         return 2 + len(check_jpeg(encode(crop(w, h), qt), qt, w, h)) - 2 + len(TAIL)
     need(used(w, h) <= S1_LEN, f"artwork too detailed even at native size ({used(w, h)} > {S1_LEN} bytes); "
                                "use a smaller --art-scale")
@@ -386,11 +410,11 @@ def convert_native(src, template_path, fit="contain", background=0, flatten_tol=
     check_layout(r, t, allow_qt=quant_scale != 1.0)
     writer_gate(r)
     decoded, diff = check_decode(r, enc)
-    return r, preview_frame(decoded, bg), {"template": tdesc, "scan_bytes": len(data), "fill": fill,
-                                                "ffmpeg_diff": diff, "notes": notes}
+    return Converted(r, preview_frame(decoded, bg), {"template": tdesc, "scan_bytes": len(data), "fill": fill,
+                                                     "ffmpeg_diff": diff, "notes": notes})
 
 
-def main():
+def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("input")
     ap.add_argument("output")
